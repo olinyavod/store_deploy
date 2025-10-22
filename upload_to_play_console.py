@@ -160,10 +160,25 @@ def main() -> int:
     parser.add_argument("--package", default="ru.tehnoupr.client", help="Имя пакета")
     parser.add_argument("--aab", dest="artifact", default="",
                         help="Путь к .aab/.apk. По умолчанию Tools/<package>-Signed.aab")
-    parser.add_argument("--track", default="internal", help="Трек: internal|alpha|beta|production")
+    parser.add_argument("--track", default="internal", help="Трек: internal|alpha(=closed)|beta(=open)|production|both")
     parser.add_argument("--status", default="completed", help="Статус релиза: draft|completed")
     parser.add_argument("--notes", default="Bug fixes and improvements", help="Текст release notes")
     parser.add_argument("--lang", default="ru-RU", help="Язык release notes (напр. ru-RU)")
+    parser.add_argument("--version-code", dest="version_code", type=int, default=None,
+                        help="Использовать существующий versionCode и пропустить загрузку файла")
+    # Доп. флаги для одновременного создания релизов в нескольких треках
+    parser.add_argument("--create-internal", action="store_true",
+                        help="Дополнительно создать релиз во внутреннем тестировании (internal)")
+    parser.add_argument("--create-closed", action="store_true",
+                        help="Дополнительно создать релиз в закрытом тестировании (closed/alpha) и отправить на модерацию при status=completed")
+    parser.add_argument("--internal-status", default=None,
+                        help="Переопределить статус для internal: draft|completed")
+    parser.add_argument("--closed-status", default=None,
+                        help="Переопределить статус для closed(alpha): draft|completed")
+    parser.add_argument("--closed-notes", default=None,
+                        help="Переопределить release notes для closed(alpha)")
+    parser.add_argument("--closed-lang", default=None,
+                        help="Переопределить язык release notes для closed(alpha)")
     parser.add_argument("--verbose", action="store_true", help="Подробный вывод при генерации токена")
 
     args = parser.parse_args()
@@ -174,15 +189,20 @@ def main() -> int:
         print(f"Error: Service account JSON file not found at path: {service_account}")
         return 1
 
+    artifact_required = args.version_code is None
     artifact_path = args.artifact or os.path.join(SCRIPT_DIR, f"{args.package}-Signed.aab")
-    if not os.path.exists(artifact_path):
-        print(f"Error: AAB/APK file not found at path: {artifact_path}")
-        return 1
+    if artifact_required:
+        if not os.path.exists(artifact_path):
+            print(f"Error: AAB/APK file not found at path: {artifact_path}")
+            return 1
 
     print("Starting Google Play Console upload process...")
     print(f"Package Name: {args.package}")
     print(f"Track: {args.track}")
-    print(f"Using file: {artifact_path}")
+    if artifact_required:
+        print(f"Using file: {artifact_path}")
+    else:
+        print(f"Using provided version code: {args.version_code}")
 
     # 1) Access token
     try:
@@ -200,20 +220,80 @@ def main() -> int:
         return 1
     print(f"Edit created with ID: {edit_id}")
 
-    # 3) Upload artifact
-    try:
-        version_code = upload_artifact(args.package, edit_id, artifact_path, access_token)
-    except Exception as e:
-        print(f"Exception during upload: {e}")
-        return 1
-    print("Artifact uploaded successfully")
-    print(f"Version code: {version_code}")
+    # 3) Upload artifact (optional)
+    if args.version_code is not None:
+        version_code = int(args.version_code)
+        print("Skipping upload step - using provided version code")
+        print(f"Version code: {version_code}")
+    else:
+        try:
+            version_code = upload_artifact(args.package, edit_id, artifact_path, access_token)
+        except Exception as e:
+            print(f"Exception during upload: {e}")
+            return 1
+        print("Artifact uploaded successfully")
+        print(f"Version code: {version_code}")
 
-    # 4) Assign to track
+    # 4) Assign to track(s)
+    def normalize_track_name(track_value: str) -> str:
+        tv = (track_value or "").strip().lower()
+        if tv == "closed":
+            return "alpha"  # API использует alpha для закрытого тестирования
+        if tv == "open":
+            return "beta"   # API использует beta для открытого тестирования
+        return tv
+
+    requested_track = normalize_track_name(args.track)
+
+    tracks_to_assign = []  # type: ignore[var-annotated]
+    if requested_track and requested_track != "both":
+        tracks_to_assign.append(requested_track)
+    # Явные флаги
+    if args.create_internal or requested_track == "both":
+        tracks_to_assign.append("internal")
+    if args.create_closed or requested_track == "both":
+        tracks_to_assign.append("alpha")
+    # Уберем дубликаты, сохраняя порядок
+    seen = set()
+    unique_tracks = []
+    for t in tracks_to_assign:
+        if t not in seen and t:
+            unique_tracks.append(t)
+            seen.add(t)
+
+    if not unique_tracks:
+        unique_tracks = ["internal"]
+
+    print("Assigning release to tracks:", ", ".join(unique_tracks))
+
     try:
-        assign_to_track(args.package, edit_id, args.track, version_code, args.status, args.lang, args.notes, access_token)
+        for track_name in unique_tracks:
+            if track_name == "internal":
+                status = (args.internal_status or args.status) or "completed"
+                lang = args.lang
+                notes = args.notes
+            elif track_name == "alpha":
+                status = (args.closed_status or args.status) or "completed"
+                lang = args.closed_lang or args.lang
+                notes = args.closed_notes or args.notes
+            else:
+                status = args.status
+                lang = args.lang
+                notes = args.notes
+
+            print(f" -> {track_name}: status={status}")
+            assign_to_track(
+                args.package,
+                edit_id,
+                track_name,
+                version_code,
+                status,
+                lang,
+                notes,
+                access_token,
+            )
     except Exception as e:
-        print(f"Error assigning to track: {e}")
+        print(f"Error assigning to track(s): {e}")
         return 1
     print("Track assignment successful")
 

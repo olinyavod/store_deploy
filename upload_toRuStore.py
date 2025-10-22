@@ -144,6 +144,36 @@ def upload_binary(package_name: str, version: str, file_path: str, jwe: str) -> 
     return data
 
 
+def commit_version(package_name: str, version: str, jwe: str, priority_update: int = 0) -> dict:
+    """
+    Отправляет черновик версии приложения на модерацию (commit).
+    См. документацию: POST /public/v1/application/{packageName}/version/{versionId}/commit?priorityUpdate={0..5}
+    """
+    if priority_update is None:
+        priority_update = 0
+    if not isinstance(priority_update, int) or not (0 <= priority_update <= 5):
+        raise ValueError("priorityUpdate должен быть целым числом от 0 до 5")
+
+    url = (
+        f"https://public-api.rustore.ru/public/v1/application/{package_name}/version/{version}/commit"
+        f"?priorityUpdate={priority_update}"
+    )
+    headers = {"Public-Token": jwe}
+
+    resp = requests.post(url, headers=headers, timeout=60)
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"status_code": resp.status_code, "text": resp.text}
+
+    if not resp.ok:
+        raise RuntimeError(
+            f"Ошибка при отправке на модерацию (HTTP {resp.status_code}). URL: {url}. Ответ: {data}"
+        )
+
+    return data
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Загрузка .aab/.apk в RuStore")
     parser.add_argument("--key-id", required=True, help="Идентификатор ключа RuStore")
@@ -152,6 +182,17 @@ def main() -> int:
     parser.add_argument("--aab", dest="artifact", default="", help="Путь к .aab/.apk. Если не указан, будет использован Tools/app.aab")
     parser.add_argument("--whats-new", default="Small changes and fixes", help="Текст изменений (whatsNew)")
     parser.add_argument("--sleep", type=int, default=5, help="Задержка перед загрузкой файла, сек")
+    parser.add_argument(
+        "--send-for-moderation",
+        action="store_true",
+        help="Отправить черновик версии на модерацию после загрузки файла",
+    )
+    parser.add_argument(
+        "--priority-update",
+        type=int,
+        default=0,
+        help="Приоритет обновления (0-5), по умолчанию 0",
+    )
 
     args = parser.parse_args()
 
@@ -214,6 +255,25 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception:
         print(str(result))
+
+    if args.send_for_moderation:
+        print("Отправляю черновик версии на модерацию (commit)...")
+        try:
+            commit_resp = commit_version(
+                package_name=args.package,
+                version=version,
+                jwe=jwe,
+                priority_update=args.priority_update,
+            )
+        except Exception as e:
+            print(f"Ошибка при отправке на модерацию: {e}")
+            return 1
+
+        print("Commit Response:")
+        try:
+            print(json.dumps(commit_resp, ensure_ascii=False, indent=2))
+        except Exception:
+            print(str(commit_resp))
 
     return 0
 
